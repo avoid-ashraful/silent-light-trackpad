@@ -12,18 +12,30 @@ import Foundation
 public final class ClickEngine {
     /// Click threshold in app pressure units. The app persists and
     /// sets this from its menu; tests set it directly.
-    public var threshold: Double = 50
+    public var threshold: Double = 50 {
+        didSet {
+            // THRESHOLD CHANGE: the preset menu is clicked with our own
+            // light click, so a lower preset lands while that finger is
+            // still easing off — above the new line, it pressed again
+            // (a phantom double-click). A finger that already clicked
+            // keeps its press until it eases below the new release
+            // line; the new preset applies from its next press.
+            if threshold < oldValue, let fingerID, touchClicked.contains(fingerID) {
+                rearmFingerID = fingerID
+            }
+        }
+    }
 
     public var onPressureChange: ((Double) -> Void)?
 
     /// Whether our synthetic button is currently held down.
     public private(set) var buttonDown = false
-    /// Whether the engine is locked until every finger lifts (a
-    /// multi-finger press was recognised as a two-finger click).
-    public var isLocked: Bool { waitForAllFingersToLift }
+    /// Whether the engine is locked for a two-finger click or tap
+    /// (see lockedFingers).
+    public var isLocked: Bool { !lockedFingers.isEmpty }
     /// Whether the current multi-touch sequence has been classified
     /// as a scroll/gesture by the movement gate.
-    public private(set) var gestureMoved = false
+    public var gestureMoved: Bool { !gestureFingers.isEmpty }
 
     private let nowProvider: () -> Double
     private let cursorProvider: () -> ClickPoint
@@ -35,7 +47,10 @@ public final class ClickEngine {
     private var clickCount = 0
     private var lastClickTime: Double = 0
     private var lastClickLocation = ClickPoint.zero
-    private var waitForAllFingersToLift = false
+    // TWO-FINGER LOCK: the fingers of the two-finger click/tap the
+    // engine is locked for (empty: not locked). Fingers that were not
+    // part of that press — a thumb resting before it — are not in it.
+    private var lockedFingers: Set<Int32> = []
     private var ignoreNativeMouseUpUntil: Double = 0
     // FAST-JAB FIX: last time a touch frame showed a finger on the
     // glass. The native-event handling uses it to tell a native press
@@ -77,16 +92,23 @@ public final class ClickEngine {
     // scroll never fires.
     private var activeTouchCount = 0
     private var touchAnchors: [Int32: ClickPoint] = [:]
+    private var touchAnchoredAt: [Int32: Double] = [:]
     private var touchLastPositions: [Int32: ClickPoint] = [:]
     private var dwellFingerID: Int32?
-    private var dwellFrames = 0
+    private var dwellStartedAt: Double?
     private var hardDwellFingerID: Int32?
     private var hardDwellFrames = 0
-    // SCROLL/GESTURE GATE: fingers that have travelled in the
-    // current multi-touch sequence. Only two or more moving fingers
-    // make a scroll/gesture; one finger moving while the others stay
-    // put is pointing with a resting thumb (see updateGestureGate).
-    private var movedFingers: Set<Int32> = []
+    // SCROLL/GESTURE GATE: when each finger last travelled, in the
+    // current multi-touch sequence. Only two or more fingers moving
+    // together make a scroll/gesture; one finger moving while the
+    // others stay put is pointing with a resting thumb (see
+    // updateGestureGate). movePending: fingers whose travel this
+    // frame still needs the next frame to confirm it.
+    private var movedAt: [Int32: Double] = [:]
+    private var movePending: Set<Int32> = []
+    // The fingers that were moving when the sequence was classified
+    // as a scroll/gesture (empty: not classified).
+    private var gestureFingers: Set<Int32> = []
     // TWO-FINGER CLICK: each finger's recent pressure readings
     // (engine time, pressure), kept for ~0.12 s, to tell a finger
     // that is pressing right now from one that is merely resting.
@@ -94,6 +116,10 @@ public final class ClickEngine {
     // MULTI-FINGER TAP: when each finger currently on the glass first
     // touched down (engine time).
     private var touchLandedAt: [Int32: Double] = [:]
+    // Fingers that left the glass in the last 20 ms: when (at), and
+    // their landing. A contact the sensor loses for a frame and gets
+    // back did not land again (see updatePressureHistory).
+    private var justLifted: [Int32: (at: Double, landed: Double, pos: ClickPoint?)] = [:]
     // The fingers of the frame being processed (palms filtered out).
     private var currentFingers: [TouchSample] = []
     // SILENT CLICK: the held press was made while another finger
@@ -119,9 +145,30 @@ public final class ClickEngine {
     // until its up arrives; while it is, the pressure path must not
     // post a second down on top of it. Refreshed by native drags
     // (tap-and-drag); expires 0.5 s after the last of them in case
-    // the up never reaches the tap.
+    // the up never reaches the tap — except while the finger whose
+    // landing macOS posted it for stays down: macOS holds it until
+    // that finger lifts (a tap-and-drag paused, still).
     private var nativeHeld = false
     private var nativeHeldAt: Double = 0
+    // THRESHOLD CHANGE: the finger that must ease off before it can
+    // press again (see threshold).
+    private var rearmFingerID: Int32?
+    private var nativeHeldBy: Int32?
+    // When macOS's tap click for a tap we had clicked came as the
+    // next finger landed: that touch is a double tap's second, and
+    // macOS posts its second click as the finger lifts.
+    private var tapClickAtLanding = -Double.infinity
+    // NATIVE PAIRING: the last native down was swallowed and its up
+    // has not come yet. Apps must see a native press whole or not at
+    // all, however late its up arrives (a fixed echo window leaked
+    // the ups of presses held past it).
+    private var nativeDownSwallowed = false
+    // TOUCH-DATA GLITCHES (see cleanFrame): raw touch IDs the driver
+    // gave the tracked finger after re-identifying it mid-press, mapped
+    // to the ID the engine knows it by; and whether the last frame
+    // replayed a tracked finger that dropped out of it.
+    private var touchAliases: [Int32: Int32] = [:]
+    private var bridgedDropout = false
 
     public init(
         now: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime },
@@ -145,6 +192,8 @@ public final class ClickEngine {
     /// active states by the platform layer; an empty array ends the
     /// current touch session).
     public func processFrame(_ touches: [TouchSample]) {
+        endSessionIfStreamStopped()
+        let touches = cleanFrame(touches)
         // PALM REJECTION (matching native): macOS filters contacts
         // by size before anything else — a palm or the heel of a
         // hand is not a finger: it must not press, count as a
@@ -167,11 +216,23 @@ public final class ClickEngine {
 
         if fingers.isEmpty {
             finishSequence()
-            waitForAllFingersToLift = false
+            lockedFingers = []
             return
         }
 
-        guard !waitForAllFingersToLift else { return }
+        // TWO-FINGER LOCK ENDS WITH ITS PRESS (from the workflow
+        // scenarios): it lasted until EVERY finger lifted, so with a
+        // thumb or the other hand resting every click stayed dead
+        // after any right-click, and the finger left on the glass
+        // could not click the menu item it slid to. The lock is over
+        // once one of the press's own fingers has lifted and the rest
+        // have eased below half the threshold (the press is done; a
+        // finger still bearing down is still the two-finger press).
+        if isLocked, !lockedFingers.isSubset(of: fingers.map(\.id)),
+           fingers.allSatisfy({ !lockedFingers.contains($0.id) || max(0, $0.pressure) < threshold * 0.5 }) {
+            lockedFingers = []
+        }
+        guard !isLocked else { return }
 
         // TWO-FINGER CLICK (from the scenario suite): real fingers
         // land light and press together, so by the time either is
@@ -186,9 +247,10 @@ public final class ClickEngine {
         // resting thumb holds
         // steady (even above half the threshold at low presets), a
         // co-pressing finger climbs.
-        if !buttonDown, fingers.filter({ isCoPressing($0) }).count >= 2 {
+        let coPressing = fingers.filter { isCoPressing($0) }
+        if !buttonDown, coPressing.count >= 2 {
             if fingerID != nil { resetSequence() }
-            waitForAllFingersToLift = true
+            lockedFingers = Set(coPressing.map(\.id))
             return
         }
 
@@ -209,13 +271,15 @@ public final class ClickEngine {
         // A second finger that only rests (low pressure) never
         // disturbs an ongoing click or drag.
         if let fingerID, let tracked = fingers.first(where: { $0.id == fingerID }) {
-            if let presser = fingers.first(where: { $0.id != fingerID && max(0, $0.pressure) >= threshold }) {
+            // A non-finite reading is a sensor glitch, never a second
+            // finger pressing.
+            if let presser = fingers.first(where: { $0.id != fingerID && $0.pressure.isFinite && max(0, $0.pressure) >= threshold }) {
                 if buttonDown, nowProvider() - tapFiredDownAt > 0.1 {
                     // A second finger pressing while a pressure-path
                     // click is held: a chord — release ours and lock.
                     releaseButtonIfNeeded()
                     resetSequence()
-                    waitForAllFingersToLift = true
+                    lockedFingers = [fingerID, presser.id]
                 } else {
                     // No click down: the watched finger turned out
                     // to be the resting one — hand tracking to the
@@ -252,7 +316,7 @@ public final class ClickEngine {
             // every finger lifts — never lock with the button down,
             // or the click would stay held for the whole lock.
             releaseButtonIfNeeded()
-            waitForAllFingersToLift = true
+            lockedFingers = Set(pressing.map(\.id))
             return
         }
 
@@ -263,6 +327,56 @@ public final class ClickEngine {
         handlePress(candidate)
     }
 
+    /// TOUCH-DATA GLITCHES (from the stream-contact suite): real
+    /// hardware data is imperfect, and each glitch used to end the
+    /// press — one press became a double-click, a drag dropped halfway.
+    ///  * The driver re-identifies a contact mid-press (it briefly split
+    ///    or merged): the tracked ID vanishes and one new ID appears in
+    ///    the same frame within ~4 mm of it — closer than two fingertips
+    ///    can be. It is the same finger: keep calling it by the old ID,
+    ///    so its press, history and gate state carry on.
+    ///  * A latched drag's finger drops out of one frame while other
+    ///    fingers keep the stream going: replay its last sample for
+    ///    that frame. A real lift holds the drag one frame (~8 ms)
+    ///    longer, except at the pad's edge, where a vanishing finger
+    ///    slid off. A plain click is not bridged: its up must come the
+    ///    moment its finger lifts. (An EMPTY frame can't be bridged: a
+    ///    real lift is one empty frame and then silence, and the engine
+    ///    has no timer.)
+    ///  * NaN or negative readings are not pressures: the finger keeps
+    ///    its last reading.
+    private func cleanFrame(_ raw: [TouchSample]) -> [TouchSample] {
+        let rawIDs = Set(raw.map(\.id))
+        touchAliases = touchAliases.filter { rawIDs.contains($0.key) && !rawIDs.contains($0.value) }
+        var touches = raw.map { touch in
+            var touch = touch
+            touch.id = touchAliases[touch.id] ?? touch.id
+            return touch
+        }
+        var bridged = false
+        if let fingerID, !touches.contains(where: { $0.id == fingerID }),
+           let last = currentFingers.first(where: { $0.id == fingerID }) {
+            let newcomers = touches.indices.filter { i in !currentFingers.contains { $0.id == touches[i].id } }
+            if newcomers.count == 1, let heir = newcomers.first,
+               hypot(touches[heir].x - last.x, touches[heir].y - last.y) <= 0.04 {
+                touchAliases[touches[heir].id] = fingerID
+                touches[heir].id = fingerID
+            } else if dragLatched, !touches.isEmpty, !bridgedDropout,
+                      // Last seen at the pad's edge: it slid off, no dropout.
+                      min(last.x, last.y, 1 - last.x, 1 - last.y) > 0.02 {
+                touches.append(last)
+                bridged = true
+            }
+        }
+        bridgedDropout = bridged
+        return touches.map { touch in
+            guard touch.pressure.isNaN || touch.pressure < 0 else { return touch }
+            var touch = touch
+            touch.pressure = pressureHistory[touch.id]?.last?.p ?? 0
+            return touch
+        }
+    }
+
     // MARK: - Native mouse events (the event-tap decisions)
 
     /// A native left-mouse-down reached the event tap. Returns true
@@ -270,11 +384,20 @@ public final class ClickEngine {
     /// press, or a duplicate of ours); false when it belongs to
     /// another input source and must pass through untouched.
     public func handleNativeMouseDown() -> Bool {
+        endSessionIfStreamStopped()
+        let swallow = decideNativeMouseDown()
+        nativeDownSwallowed = swallow
+        if swallow { nativeHeld = false }
+        return swallow
+    }
+
+    private func decideNativeMouseDown() -> Bool {
         if buttonDown {
             // Our click is already down — the usual order, since the
             // light pressure click fires before the finger reaches
             // Apple's heavier native threshold. Swallow the native
             // press so one press stays one click.
+            if let fingerID { markPhysical(fingerID) }
             return true
         }
         let now = nowProvider()
@@ -283,23 +406,22 @@ public final class ClickEngine {
         // lands, or with only fingers that were already resting — is
         // macOS's tap click for it, not a jab.
         if now - lastTapEndedAt <= 0.5, activeTouchCount == 0 || isTapClickMoment(now) {
-            if lastTapClicked, activeTouchCount > 0 {
-                // The tap was a light press we already clicked for,
-                // and the press comes as the next finger lands:
-                // macOS's tap click is a duplicate — swallow it and
-                // its up. (With nothing on the glass it may as well
-                // be a mouse; that passes, as before.)
-                ignoreNativeMouseUpUntil = max(ignoreNativeMouseUpUntil, now + 0.15)
+            if lastTapClicked, activeTouchCount > 0 || isTapClickTiming(now) {
+                // The tap was a light press we already clicked for:
+                // with Tap to click on, macOS answers the same touch
+                // with a click of its own (as the next finger lands,
+                // or after the lift) — a duplicate. Swallow it (its
+                // up follows), once per tap: a later press is not it.
+                if activeTouchCount > 0 { tapClickAtLanding = now }
+                lastTapEndedAt = -.infinity
                 return true
-            }
-            if lastTapClicked {
-                holdNative(now)
-                return false
             }
             // A tap too light for our click: macOS's own tap click,
             // silent, with its double tap and tap-and-drag. Let it
-            // through untouched.
+            // through untouched. (After a tap we clicked, with nothing
+            // on the glass and off macOS's timing: a mouse — passes.)
             holdNative(now)
+            nativeHeldBy = currentFingers.first { (touchLandedAt[$0.id] ?? -.infinity) >= lastTapEndedAt }?.id
             return false
         }
         if activeTouchCount == 0 {
@@ -324,13 +446,50 @@ public final class ClickEngine {
             // not ours; pass it through. And never answer during a
             // classified scroll/gesture: a native press surfacing
             // mid-scroll is swallowed, not converted into our click.
-            if !waitForAllFingersToLift, !gestureMoved {
+            if currentFingers.contains(where: { touchClicked.contains($0.id) }) {
+                // Our click already answered this touch and released
+                // (the native press reached the tap late): swallow it,
+                // never a second click.
+                return true
+            }
+            guard let jabber = jabbingFinger(now) else {
+                // No finger on the glass is pressing: an external
+                // mouse clicking while fingers rest, or macOS's own
+                // three-finger drag. Not a press of ours — pass it.
+                holdNative(now)
+                return false
+            }
+            if !isLocked, !gestureMoved {
+                // Credit the click to the finger that jabbed, not a
+                // resting one the engine happened to be watching.
+                fingerID = jabber.id
+                markPhysical(jabber.id)
                 fireButtonDown(fromTap: true)
             }
             return true
         }
         holdNative(now)
         return false
+    }
+
+    /// FAST-JAB: the finger behind a native press that beat its
+    /// pressure frame — one pressing right now, or else the finger
+    /// that landed last, within 0.1 s (a jab lands and trips macOS's
+    /// click within a frame or two). Three or more fingers landing
+    /// together are macOS's three-finger drag, never a jab.
+    private func jabbingFinger(_ now: Double) -> TouchSample? {
+        if let pressing = currentFingers.first(where: { isCoPressing($0) }) { return pressing }
+        let landed = { (finger: TouchSample) in self.touchLandedAt[finger.id] ?? -.infinity }
+        guard let last = currentFingers.max(by: { landed($0) < landed($1) }), now - landed(last) <= 0.1,
+              currentFingers.filter({ landed(last) - landed($0) <= 0.1 }).count < 3 else { return nil }
+        return last
+    }
+
+    /// A press that tripped macOS's own click is a physical click, not
+    /// a tap: macOS posts no tap click for it, so it must not be
+    /// remembered as one.
+    private func markPhysical(_ id: Int32) {
+        touchLandedPos[id] = nil
     }
 
     /// Whether every finger on the glass either was there before the
@@ -346,23 +505,40 @@ public final class ClickEngine {
         }
     }
 
+    /// With nothing on the glass, whether a native press comes when
+    /// macOS posts a tap's click (device recording): after its
+    /// double-tap wait, 0.22–0.25 s after the lift; or as the finger
+    /// lifts (≤ 30 ms) when the tap is a double tap's second. A mouse
+    /// clicking at any other moment passes.
+    private func isTapClickTiming(_ now: Double) -> Bool {
+        let sinceLift = now - lastTapEndedAt
+        return (0.18 ... 0.28).contains(sinceLift)
+            || (sinceLift <= 0.05 && lastTapEndedAt - tapClickAtLanding <= 0.35)
+    }
+
     private func holdNative(_ now: Double) {
         nativeHeld = true
         nativeHeldAt = now
+        nativeHeldBy = nil
     }
 
     /// Whether a native press we let through is still held by macOS
     /// (see nativeHeld).
     private var nativePressHeld: Bool {
-        nativeHeld && nowProvider() - nativeHeldAt <= 0.5
+        nativeHeld && (nowProvider() - nativeHeldAt <= 0.5 || currentFingers.contains { $0.id == nativeHeldBy })
     }
 
     /// A native left-mouse-up reached the event tap. Returns true
-    /// when it must be swallowed: it pairs with a held synthetic
-    /// click, or it is the native echo of a click we just released.
-    /// The up of a native press we let through always passes too.
+    /// when it must be swallowed: its down was swallowed, it pairs
+    /// with a held synthetic click, or it is the native echo of a
+    /// click we just released. The up of a native press we let
+    /// through always passes.
     public func handleNativeMouseUp() -> Bool {
-        if nativeHeld, !buttonDown {
+        if nativeDownSwallowed {
+            nativeDownSwallowed = false
+            return true
+        }
+        if nativeHeld {
             nativeHeld = false
             return false
         }
@@ -385,6 +561,7 @@ public final class ClickEngine {
     /// server drives itself once initiated, survived.) With no
     /// button held, returns false and the event passes untouched.
     public func handleNativeMouseMove(at point: ClickPoint, dragging: Bool = false) -> Bool {
+        endSessionIfStreamStopped()
         guard buttonDown else {
             // A native drag of a press we let through (tap and drag):
             // macOS still holds its button.
@@ -410,18 +587,21 @@ public final class ClickEngine {
         dragLatched = false
         dragOrigin = nil
         resetSequence()
-        waitForAllFingersToLift = false
+        lockedFingers = []
         touchAnchors = [:]
+        touchAnchoredAt = [:]
         touchLastPositions = [:]
-        gestureMoved = false
+        gestureFingers = []
         dwellFingerID = nil
-        dwellFrames = 0
+        dwellStartedAt = nil
         hardDwellFingerID = nil
         hardDwellFrames = 0
         activeTouchCount = 0
-        movedFingers = []
+        movedAt = [:]
+        movePending = []
         pressureHistory = [:]
         touchLandedAt = [:]
+        justLifted = [:]
         currentFingers = []
         touchClicked = []
         touchLandedPos = [:]
@@ -429,6 +609,24 @@ public final class ClickEngine {
         lastTapEndedAt = -.infinity
         lastTapClicked = false
         nativeHeld = false
+        touchAliases = [:]
+        bridgedDropout = false
+    }
+
+    /// STALE STREAM: when the lid closes (or the trackpad drops off)
+    /// mid-press, frames just stop — no "all lifted" frame ever
+    /// comes. A held button then turned every external mouse move
+    /// into a drag and swallowed its clicks, and a lock or scroll
+    /// classification outlived the hand. Frames arrive every few ms
+    /// while anything touches, so none for a second means the
+    /// session ended: end it as an empty frame would. Landing times
+    /// are kept — a hand still resting there landed long ago, not
+    /// now (a fresh landing would read as a two-finger tap).
+    private func endSessionIfStreamStopped() {
+        guard nowProvider() - lastTouchActivityTime > 1 else { return }
+        finishSequence()
+        lockedFingers = []
+        updateGestureGate([])
     }
 
     // MARK: - Gesture gate
@@ -437,42 +635,51 @@ public final class ClickEngine {
     /// any click logic: anchor each touch when it joins a
     /// multi-touch sequence, and mark a finger as moved once it has
     /// travelled ~2 mm from its anchor (0.02 in the trackpad's
-    /// normalised coordinates) or ~1.2 mm in a single frame — a
-    /// flick's speed gives it away before its travel does. The
-    /// sequence is a scroll/gesture once TWO or more fingers have
-    /// moved: scrolls, swipes, pinches and rotations move every
+    /// normalised coordinates) within 0.5 s and is still there a
+    /// frame later — or ~1.2 mm in a single frame: at once when two
+    /// fingers jump together (a flick's speed gives it away before
+    /// its travel does), a lone finger only if it is still away from
+    /// its anchor the next frame. The sequence is a scroll/gesture
+    /// once TWO or more fingers have moved within 0.1 s of each
+    /// other: scrolls, swipes, pinches and rotations move every
     /// finger, while one finger moving with the others still is
     /// pointing (or dragging) with a resting thumb, which macOS
     /// treats as ordinary pointing — the original rule (any one
     /// finger moving) killed every light click after the index
     /// moved the cursor while a thumb rested, until the thumb
-    /// lifted. The classification sticks until every finger lifts —
-    /// a finger that keeps gliding after the other one leaves is
-    /// still scrolling, not pressing.
+    /// lifted. The classification sticks until the fingers that were
+    /// moving when it was made have lifted — one that keeps gliding
+    /// after the other leaves is still scrolling, not pressing.
     private func updateGestureGate(_ active: [TouchSample]) {
         if active.isEmpty {
             touchAnchors = [:]
+            touchAnchoredAt = [:]
             touchLastPositions = [:]
-            movedFingers = []
-            gestureMoved = false
+            movedAt = [:]
+            movePending = []
+            gestureFingers = []
             dwellFingerID = nil
-            dwellFrames = 0
+            dwellStartedAt = nil
             hardDwellFingerID = nil
             hardDwellFrames = 0
             return
         }
+        let now = nowProvider()
         let ids = Set(active.map(\.id))
-        movedFingers = movedFingers.intersection(ids)
+        movedAt = movedAt.filter { ids.contains($0.key) }
         // RESTING FINGERS OUTLAST A GESTURE: once every finger that
-        // moved has lifted, the fingers still down never moved —
-        // a thumb resting through a scroll. The scroll is over; they
-        // must not keep it alive (light clicks stayed dead until the
-        // thumb lifted). A finger that moved and is still down keeps
-        // the classification: it is still gliding.
-        if gestureMoved, movedFingers.isEmpty {
-            gestureMoved = false
-            hardDwellFingerID = nil
-            hardDwellFrames = 0
+        // was scrolling has lifted, the fingers still down were not
+        // part of it — a thumb resting through the scroll, or dragged
+        // ~3 mm along by it, which moved but only after the scroll
+        // began (light clicks stayed dead until the thumb lifted). A
+        // scrolling finger still down keeps the classification: it
+        // is still gliding.
+        if gestureMoved {
+            gestureFingers.formIntersection(ids)
+            if gestureFingers.isEmpty {
+                hardDwellFingerID = nil
+                hardDwellFrames = 0
+            }
         }
         guard active.count >= 2 else {
             // A lone finger is never a gesture by itself. Forget the
@@ -482,34 +689,63 @@ public final class ClickEngine {
             // and touch IDs are reused (a reused ID's old spot looked
             // like a flick, killing the click).
             touchAnchors = [:]
+            touchAnchoredAt = [:]
             touchLastPositions = [:]
+            movePending = []
             return
         }
         touchAnchors = touchAnchors.filter { ids.contains($0.key) }
+        touchAnchoredAt = touchAnchoredAt.filter { ids.contains($0.key) }
         touchLastPositions = touchLastPositions.filter { ids.contains($0.key) }
+        var jumpers: [Int32] = []
         for touch in active {
+            let here = ClickPoint(x: touch.x, y: touch.y)
             // VELOCITY TRIGGER: per-frame displacement of this finger.
+            var jumped = false
             if let last = touchLastPositions[touch.id] {
                 let vx = touch.x - last.x
                 let vy = touch.y - last.y
-                if vx * vx + vy * vy > 0.000144 {
-                    movedFingers.insert(touch.id)
-                }
+                jumped = vx * vx + vy * vy > 0.000144
+                if jumped { jumpers.append(touch.id) }
             }
-            touchLastPositions[touch.id] = ClickPoint(x: touch.x, y: touch.y)
+            touchLastPositions[touch.id] = here
 
-            if let anchor = touchAnchors[touch.id] {
-                let dx = touch.x - anchor.x
-                let dy = touch.y - anchor.y
-                if dx * dx + dy * dy > 0.0004 {
-                    movedFingers.insert(touch.id)
-                }
+            // Travel counts within 0.5 s of the anchor: a resting
+            // thumb drifting a few mm over seconds is not moving.
+            guard let anchor = touchAnchors[touch.id], let at = touchAnchoredAt[touch.id], now - at <= 0.5 else {
+                touchAnchors[touch.id] = here
+                touchAnchoredAt[touch.id] = now
+                movePending.remove(touch.id)
+                continue
+            }
+            let dx = touch.x - anchor.x
+            let dy = touch.y - anchor.y
+            let travelled = dx * dx + dy * dy > 0.0004
+            // A move (travel, or one finger's jump) must still be
+            // there on the next frame: a one-frame position glitch
+            // that snaps back is not a moving finger.
+            if travelled, movePending.contains(touch.id) {
+                movedAt[touch.id] = now
+                touchAnchors[touch.id] = here
+                touchAnchoredAt[touch.id] = now
+                movePending.remove(touch.id)
+            } else if travelled || jumped {
+                movePending.insert(touch.id)
             } else {
-                touchAnchors[touch.id] = ClickPoint(x: touch.x, y: touch.y)
+                movePending.remove(touch.id)
             }
         }
-        if movedFingers.count >= 2 {
-            gestureMoved = true
+        // Two fingers jumping in the same frame is a flick: classify
+        // at once.
+        if jumpers.count >= 2 {
+            for id in jumpers { movedAt[id] = now }
+        }
+        // Moving TOGETHER (within 0.1 s): a scroll moves its fingers
+        // at once; the index pointing, then the thumb settling, is not
+        // a scroll.
+        let moving = movedAt.filter { now - $0.value <= 0.1 }.keys
+        if !gestureMoved, moving.count >= 2 {
+            gestureFingers = Set(moving)
         }
     }
 
@@ -519,10 +755,12 @@ public final class ClickEngine {
     private func updatePressureHistory(_ fingers: [TouchSample]) {
         let now = nowProvider()
         let ids = Set(fingers.map(\.id))
+        justLifted = justLifted.filter { now - $0.value.at <= 0.02 }
         // TAP TO CLICK: a finger that lifts after at most 0.35 s on
         // the glass was a tap.
         for (id, landed) in touchLandedAt where !ids.contains(id) {
-            guard now - landed <= 0.35, !gestureMoved, !waitForAllFingersToLift,
+            justLifted[id] = (now, landed, touchLandedPos[id])
+            guard now - landed <= 0.35, !gestureMoved, !isLocked,
                   let from = touchLandedPos[id], let to = touchLastPos[id] else { continue }
             let dx = to.x - from.x, dy = to.y - from.y
             if dx * dx + dy * dy <= 0.04 * 0.04 {
@@ -537,8 +775,17 @@ public final class ClickEngine {
         touchLandedAt = touchLandedAt.filter { ids.contains($0.key) }
         for finger in fingers {
             if touchLandedAt[finger.id] == nil {
-                touchLandedAt[finger.id] = now
-                touchLandedPos[finger.id] = ClickPoint(x: finger.x, y: finger.y)
+                // FLICKER (from the stream tests): a resting thumb that
+                // drops out for a frame came back "just landed", beside
+                // the index landing — and the index's click read as a
+                // two-finger tap. Back within 20 ms, it keeps its landing.
+                if let gone = justLifted[finger.id] {
+                    touchLandedAt[finger.id] = gone.landed
+                    touchLandedPos[finger.id] = gone.pos
+                } else {
+                    touchLandedAt[finger.id] = now
+                    touchLandedPos[finger.id] = ClickPoint(x: finger.x, y: finger.y)
+                }
             }
             touchLastPos[finger.id] = ClickPoint(x: finger.x, y: finger.y)
             var history = pressureHistory[finger.id] ?? []
@@ -570,11 +817,18 @@ public final class ClickEngine {
     /// before the finger that presses; fingers set down together and
     /// left to rest press later than any tap does.
     private func isMultiFingerTap(_ touch: TouchSample) -> Bool {
-        guard let landed = touchLandedAt[touch.id] else { return false }
+        tapFingers(touch).count > 1
+    }
+
+    /// `touch` and the fingers that touched down with it (see
+    /// isMultiFingerTap).
+    private func tapFingers(_ touch: TouchSample) -> [Int32] {
+        guard let landed = touchLandedAt[touch.id] else { return [touch.id] }
         let now = nowProvider()
-        return currentFingers.contains { other in
-            guard other.id != touch.id, let otherLanded = touchLandedAt[other.id] else { return false }
-            return abs(otherLanded - landed) <= 0.1 && now - max(otherLanded, landed) <= 0.3
+        return [touch.id] + currentFingers.compactMap { other in
+            guard other.id != touch.id, let otherLanded = touchLandedAt[other.id],
+                  abs(otherLanded - landed) <= 0.1 && now - max(otherLanded, landed) <= 0.3 else { return nil }
+            return other.id
         }
     }
 
@@ -597,7 +851,12 @@ public final class ClickEngine {
             // accidental scroll clicks stay dead.
             return hardDwellFrames >= 2
         }
-        if activeTouchCount >= 2, dwellFrames < 3 { return false }
+        if activeTouchCount >= 2 {
+            // Timed, not counted: 15 ms is the 3rd frame at the
+            // trackpad's ~120 Hz. Counting frames dropped a quick
+            // press at 60 Hz and passed a landing spike at 240 Hz.
+            guard let since = dwellStartedAt, nowProvider() - since >= 0.015 else { return false }
+        }
         return true
     }
 
@@ -610,14 +869,15 @@ public final class ClickEngine {
         // SCROLL/GESTURE GATE: track how long this finger has been
         // pressing at/above the threshold (see clickGateAllowsPress).
         if pressure >= threshold {
-            if dwellFingerID == touch.id {
-                dwellFrames += 1
-            } else {
+            if dwellFingerID != touch.id || dwellStartedAt == nil {
                 dwellFingerID = touch.id
-                dwellFrames = 1
+                dwellStartedAt = nowProvider()
             }
-        } else if dwellFingerID == touch.id {
-            dwellFrames = 0
+        } else if dwellFingerID == touch.id, pressure < threshold * 0.9 {
+            // A light press hovering at the threshold wavers a few
+            // units around it; only a real dip (below 90%) restarts
+            // the dwell — a scroll's landing spike falls far below.
+            dwellStartedAt = nil
         }
 
         // HARD-PRESS OVERRIDE bookkeeping: how long this finger has
@@ -634,7 +894,8 @@ public final class ClickEngine {
             hardDwellFrames = 0
         }
 
-        if !buttonDown, !nativePressHeld, pressure >= threshold, clickGateAllowsPress() {
+        if rearmFingerID == touch.id, pressure <= threshold * 0.7 { rearmFingerID = nil }
+        if !buttonDown, !nativePressHeld, rearmFingerID != touch.id, pressure >= threshold, clickGateAllowsPress() {
             if !gestureMoved, activeTouchCount >= 2, isMultiFingerTap(touch) {
                 // MULTI-FINGER TAP (from on-device feedback): two or
                 // three fingers that touched down together and one
@@ -645,7 +906,7 @@ public final class ClickEngine {
                 // only way here is the deliberate hard-press
                 // override.)
                 resetSequence()
-                waitForAllFingersToLift = true
+                lockedFingers = Set(tapFingers(touch))
                 return
             }
             fireButtonDown()
@@ -689,7 +950,13 @@ public final class ClickEngine {
         // latched drag (above): its release line is ~10% of the
         // threshold — near zero — so a pressure dip mid-drag can
         // never let go early.
-        if buttonDown, pressure <= (dragLatched ? threshold * 0.1 : threshold * 0.7) {
+        // A held press reading exactly 0 for one frame straight from
+        // above the release line is a sensor dropout, not a release: a
+        // finger easing off passes through the values between. The next
+        // frame decides.
+        let releaseLine = dragLatched ? threshold * 0.1 : threshold * 0.7
+        let previous = pressureHistory[touch.id]?.dropLast().last?.p ?? 0
+        if buttonDown, pressure <= releaseLine, !(pressure == 0 && previous > releaseLine) {
             releaseButtonIfNeeded()
         }
     }
@@ -764,6 +1031,7 @@ public final class ClickEngine {
 
     private func resetSequence() {
         fingerID = nil
+        rearmFingerID = nil
         onPressureChange?(0)
     }
 

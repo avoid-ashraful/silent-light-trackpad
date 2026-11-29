@@ -66,9 +66,11 @@ light click is completely silent / feel-less.
      if any finger travels ~2 mm from where the multi-touch sequence
      began, the sequence is a scroll/gesture and clicks are
      suppressed until all fingers lift; a genuine press with a
-     resting finger must additionally hold the threshold for 3
-     frames, which filters out the landing spike when fingers come
-     down to scroll. Single-finger presses are unchanged and still
+     resting finger must additionally hold the threshold for 15 ms
+     (the 3rd frame at ~120 Hz), which filters out the landing spike
+     when fingers come down to scroll. It was a count of 3 frames,
+     which dropped a quick press on a 60 Hz stream and passed a
+     16 ms spike on a 240 Hz one; it is now timed. Single-finger presses are unchanged and still
      fire instantly; the same gate also covers most three-finger
      gesture cases.
    - Drag event numbers: even with the latch, tab drags in
@@ -161,6 +163,87 @@ light click is completely silent / feel-less.
      its own. Fixture: `Tests/LightClickCoreTests/Fixtures/
      tap-to-click-session.jsonl` (50 s of the recording; replays with
      no output).
+   - Sleep mid-press: closing the lid stops the touch frames with no
+     "all lifted" frame, so the engine woke still holding the button —
+     an external mouse's moves became drags and its clicks were
+     swallowed — or still locked, or still classifying a reused touch
+     ID as scrolling. The app now resets the engine (posting the up of
+     anything held) on sleep, screen lock, session switch and wake;
+     and the engine itself ends a session after 1 s with no touch
+     frame (frames flow every few ms while anything touches), before
+     handling the next frame or mouse event.
+   - Lowering the preset mid-release: the preset menu is clicked with
+     our own light click, so a lower preset landed while that finger
+     was still easing off, and the finger — now above the new line —
+     clicked again (a phantom double-click). A finger that already
+     clicked now has to ease below the new release line first; the
+     new preset applies from its next press.
+   - Native pairing round (Tap to click kept ON): a light click is
+     also a tap to macOS, which then posts its own click — 0.22–0.25 s
+     after the lift, or as the finger lifts when the tap is a double
+     tap's second (both measured in the recording). It passed with
+     nothing on the glass, so one light click reached apps as two and
+     a light double click as a triple. macOS's tap click for a tap our
+     click already answered is now swallowed (down and up) at those
+     moments, once per tap; a mouse clicking at any other moment
+     still passes. A native up now follows its own down — swallowed
+     if its down was, passed if its down was — however late it comes
+     (the 0.15 s echo window leaked the ups of firm presses held past
+     it, and a lost up made a later press's up leak). A tap-and-drag
+     paused longer than 0.5 s is held for as long as its finger stays
+     down, so a press during the pause no longer posts our down on top
+     of macOS's held one. Fast-jab path: a late native press for a
+     touch we already clicked is swallowed, never a second click; a
+     native press with no finger pressing or just landed alone — a
+     mouse clicking while fingers rest, macOS's three-finger drag —
+     passes untouched (it used to become a cut-short click that
+     vibrated); and a jab's click is credited to the jabbing finger,
+     not a resting thumb, so a double jab beside a thumb is a
+     double click with both pulses. Left open: a firm click beside a
+     resting thumb whose 3-frame dwell fires before macOS's own click
+     stays silent — pulsing then would need the haptic later than its
+     down.
+   - Resting-thumb round (from the workflow scenarios): the
+     two-finger lock lasted until EVERY finger lifted, so with a
+     thumb or the other hand resting every click stayed dead after
+     any right-click, and the finger left on the glass could not
+     click the menu item it slid to. The lock now covers only the
+     fingers of the two-finger click/tap and ends once one of them
+     lifts and the rest ease below half the threshold. The scroll
+     gate no longer mistakes a resting thumb for a scrolling finger:
+     fingers count as a scroll only when they move within 0.1 s of
+     each other (pointing, then the thumb settling, is not a scroll);
+     travel counts within 0.5 s (a slow drift is not movement); a
+     one-frame position glitch that snaps back is ignored (two
+     fingers jumping together still classify a flick at once); and
+     the classification ends when the fingers that were scrolling
+     lift, even if a thumb they dragged along stays. A thumb the
+     sensor loses for a frame keeps its landing time, so the
+     index's click is no longer read as a two-finger tap. With a
+     finger resting, the 3-frame dwell restarts only on a real dip
+     (below 90% of the threshold), so a light press wavering at the
+     threshold still clicks.
+   - Imperfect touch data (from the stream-contact suite): real
+     hardware glitches each ended the press, so one press became a
+     double-click or a drag dropped halfway. Now: a touch ID that
+     changes mid-press (one new ID appearing within ~4 mm of the
+     vanished tracked one, in the same frame) is the same finger; a
+     latched drag's finger missing from one frame while other fingers
+     stay on the glass is bridged for that frame (a real lift beside a
+     resting finger drops the drag one frame, ~8 ms, later, except at
+     the pad's edge, where the finger slid off; a plain click still
+     releases the moment its finger lifts); NaN or negative
+     readings keep the finger's last reading; one exact-0 reading
+     straight from a held press is a dropout, decided by the next
+     frame; and a resting finger's non-finite reading never counts as
+     a chord. Still open: an EMPTY frame (the only finger drops out)
+     can't be bridged, as a real lift is one empty frame and then
+     silence (checked in the device recording) and the engine has no
+     timer. Easing a latched drag off without lifting also still
+     holds it: a still, relaxed finger pausing mid-drag looks the
+     same (40% of the 30 g preset is pointing pressure), and
+     releasing there would bring back the dropped drags the latch
+     fixed.
 3. `Sources/AppDelegate.swift` — the haptics menu item is no longer a
    disabled status label. Upstream it was created with `action: nil` and
    `isEnabled = false` ("Haptics: fully disabled"), so its state could
